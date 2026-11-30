@@ -292,23 +292,38 @@ export const GameView: React.FC<GameViewProps> = ({
     };
   }, []);
 
+  // Стабилизация размеров холста после поворота экрана на мобильных устройствах
+  const scheduleCanvasResizeSettle = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      engineRef.current?.resizeCanvas();
+    });
+    window.setTimeout(() => {
+      setViewport(getViewportMetrics());
+      engineRef.current?.resizeCanvas();
+    }, 140);
+    window.setTimeout(() => {
+      setViewport(getViewportMetrics());
+      engineRef.current?.resizeCanvas();
+    }, 340);
+  }, []);
+
   // Monitor viewport resize, visualViewport & auto-rotation across all phones
   useEffect(() => {
     unlockAutoRotation();
     const unsubViewport = subscribeViewport((metrics) => {
       setViewport(metrics);
-      engineRef.current?.resizeCanvas();
+      scheduleCanvasResizeSettle();
     });
     const unsubFs = subscribeFullscreen((active) => {
       setFullscreenActive(active);
       setViewport(getViewportMetrics());
-      engineRef.current?.resizeCanvas();
+      scheduleCanvasResizeSettle();
     });
     return () => {
       unsubViewport();
       unsubFs();
     };
-  }, []);
+  }, [scheduleCanvasResizeSettle]);
 
   // Measure available arena slot precisely so 15x15 square always fits 100% in one screen
   useEffect(() => {
@@ -317,15 +332,21 @@ export const GameView: React.FC<GameViewProps> = ({
     const measure = () => {
       const rect = slot.getBoundingClientRect();
       const side = Math.floor(Math.max(160, Math.min(rect.width, rect.height)));
-      setArenaPx(side);
-      engineRef.current?.resizeCanvas();
+      if (side > 0) {
+        setArenaPx((prev) => (prev !== side ? side : prev));
+        window.requestAnimationFrame(() => {
+          engineRef.current?.resizeCanvas();
+        });
+      }
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(slot);
     const rafId = window.requestAnimationFrame(measure);
+    const t1 = window.setTimeout(measure, 160);
     return () => {
       window.cancelAnimationFrame(rafId);
+      window.clearTimeout(t1);
       ro.disconnect();
     };
   }, [settings.touchMode, viewport.width, viewport.height, viewport.orientation, fullscreenActive]);
@@ -677,6 +698,7 @@ export const GameView: React.FC<GameViewProps> = ({
         }}
         onFlipOrientation={() => {
           void flipOrientation();
+          scheduleCanvasResizeSettle();
         }}
         onPause={handlePauseToggle}
       />
