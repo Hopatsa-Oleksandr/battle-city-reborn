@@ -175,6 +175,15 @@ export const GameView: React.FC<GameViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const arenaSlotRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
+
+  const handleCanvasRef = useCallback((node: HTMLCanvasElement | null) => {
+    canvasRef.current = node;
+    if (node && engineRef.current) {
+      engineRef.current.attachCanvas(node);
+      engineRef.current.resizeCanvas();
+    }
+  }, []);
+
   const [arenaPx, setArenaPx] = useState<number>(520);
   const [hud, setHud] = useState<HUDState>(() =>
     createInitialHud(initialLevelId, mode, customLevel)
@@ -774,7 +783,7 @@ export const GameView: React.FC<GameViewProps> = ({
             className="relative shrink-0 overflow-hidden rounded-lg border-2 border-slate-700/80 bg-[#0B1018] shadow-2xl"
           >
             <canvas
-              ref={canvasRef}
+              ref={handleCanvasRef}
               className="block h-full w-full touch-none"
               aria-label="Игровое поле Battle City Reborn"
             />
