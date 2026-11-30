@@ -1,0 +1,6 @@
+{
+  "name": "BATTLE CITY: REBORN",
+  "description": "Современная браузерная тактическая аркада — ремейк классических Танчиков с 30 уникальными уровнями, процедурной 2.5D-графикой, Web Audio синтезатором и онлайн-кооперативом на двоих через WebRTC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
