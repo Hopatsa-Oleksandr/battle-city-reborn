@@ -1,5 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Check, Copy, Play, RefreshCw, Users } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Link2,
+  Play,
+  RefreshCw,
+  Send,
+  Users,
+} from 'lucide-react';
 import { LEVEL_CONFIGS } from '../game/maps';
 import {
   NetworkConnectionState,
@@ -9,23 +18,58 @@ import {
 
 interface CoopLobbyProps {
   initialLevelId: number;
+  initialInviteCode?: string;
   onStartMatch: (mode: 'coop_host' | 'coop_client', levelId: number, roomCode: string) => void;
   onBack: () => void;
 }
 
+const copyTextWithFallback = async (text: string): Promise<boolean> => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for restricted iframe clipboard permissions
+  }
+  try {
+    const input = document.createElement('input');
+    input.value = text;
+    input.style.position = 'fixed';
+    input.style.opacity = '0';
+    document.body.appendChild(input);
+    input.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(input);
+    return ok;
+  } catch {
+    return false;
+  }
+};
+
 export const CoopLobby: React.FC<CoopLobbyProps> = ({
   initialLevelId,
+  initialInviteCode,
   onStartMatch,
   onBack,
 }) => {
-  const [tab, setTab] = useState<'host' | 'join'>('host');
+  const [tab, setTab] = useState<'host' | 'join'>(initialInviteCode ? 'join' : 'host');
   const [roomCode, setRoomCode] = useState('');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(
+    initialInviteCode ? normalizeRoomCode(initialInviteCode) : ''
+  );
   const [selectedLevel, setSelectedLevel] = useState(initialLevelId);
   const [connState, setConnState] = useState<NetworkConnectionState>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const autoJoinedRef = useRef(false);
+
+  const inviteUrl = roomCode
+    ? `${window.location.origin}${window.location.pathname}?room=${roomCode}`
+    : '';
 
   useEffect(() => {
     networkManager.setCallbacks({
@@ -47,16 +91,34 @@ export const CoopLobby: React.FC<CoopLobbyProps> = ({
         setErrorMessage('');
       },
     });
-
-    return () => {
-      // Do not destroy active connection if transitioning straight to match;
-      // App/Back button handles cleanup explicitly.
-    };
   }, [onStartMatch]);
+
+  // Auto-join if opened via ?room=XXXX invite link
+  useEffect(() => {
+    if (!initialInviteCode || autoJoinedRef.current) return;
+    const clean = normalizeRoomCode(initialInviteCode);
+    if (clean.length !== 4) return;
+
+    autoJoinedRef.current = true;
+    setTab('join');
+    setJoinCode(clean);
+    setErrorMessage('');
+
+    networkManager
+      .joinRoom(clean)
+      .then(() => {
+        setRoomCode(clean);
+        setStatusMessage('Подключено к хосту. Ожидание запуска боя...');
+      })
+      .catch((err) => {
+        setErrorMessage(err instanceof Error ? err.message : 'Ошибка подключения.');
+      });
+  }, [initialInviteCode]);
 
   const handleCreateRoom = async () => {
     setErrorMessage('');
-    setCopied(false);
+    setCopiedCode(false);
+    setCopiedLink(false);
     try {
       const code = await networkManager.createRoom();
       setRoomCode(code);
@@ -84,21 +146,25 @@ export const CoopLobby: React.FC<CoopLobbyProps> = ({
 
   const handleCopyCode = async () => {
     if (!roomCode) return;
-    try {
-      await navigator.clipboard.writeText(roomCode);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback for restricted iframe clipboard permissions
-      const input = document.createElement('input');
-      input.value = roomCode;
-      document.body.appendChild(input);
-      input.select();
-      document.execCommand('copy');
-      document.body.removeChild(input);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+    if (await copyTextWithFallback(roomCode)) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
     }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!inviteUrl) return;
+    if (await copyTextWithFallback(inviteUrl)) {
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    }
+  };
+
+  const handleShareTelegram = () => {
+    if (!inviteUrl) return;
+    const text = `⚡ Заходи в Battle City: Reborn (кооп)! Комната ${roomCode} — нажми на ссылку, подключишься автоматически:`;
+    const tgUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(text)}`;
+    window.open(tgUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleLaunchCoop = () => {
@@ -181,7 +247,7 @@ export const CoopLobby: React.FC<CoopLobbyProps> = ({
                 <div className="space-y-4">
                   <p className="text-sm leading-relaxed text-slate-300">
                     Вы играете за <strong className="text-cyan-400">Игрока 1 (Синий танк)</strong>.
-                    Создайте комнату и передайте 4-символьный код напарнику.
+                    Создайте комнату и передайте код или ссылку-приглашение напарнику.
                   </p>
                   <button
                     type="button"
@@ -212,7 +278,7 @@ export const CoopLobby: React.FC<CoopLobbyProps> = ({
                         onClick={handleCopyCode}
                         className="flex h-10 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700"
                       >
-                        {copied ? (
+                        {copiedCode ? (
                           <>
                             <Check className="h-4 w-4 text-emerald-400" />
                             <span>Скопировано</span>
@@ -220,11 +286,36 @@ export const CoopLobby: React.FC<CoopLobbyProps> = ({
                         ) : (
                           <>
                             <Copy className="h-4 w-4" />
-                            <span>Копировать</span>
+                            <span>Код</span>
                           </>
                         )}
                       </button>
                     </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyInviteLink}
+                        className="flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-xs font-bold text-emerald-300 transition-colors hover:bg-emerald-500/25"
+                      >
+                        {copiedLink ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedLink ? 'Ссылка скопирована!' : 'Скопировать ссылку'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleShareTelegram}
+                        className="flex h-9 items-center gap-1.5 rounded-lg bg-sky-500 px-3 text-xs font-bold text-slate-950 transition-colors hover:bg-sky-400"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>Пригласить в Telegram</span>
+                      </button>
+                    </div>
+
                     <div className="mt-3 text-xs font-medium text-slate-300">
                       {connState === 'connected' ? (
                         <span className="text-emerald-400">

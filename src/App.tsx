@@ -37,7 +37,7 @@ import {
   unlockAutoRotation,
 } from './game/display';
 import { hapticsEngine } from './game/haptics';
-import { networkManager } from './game/network';
+import { networkManager, normalizeRoomCode } from './game/network';
 import { soundEngine } from './game/sound';
 import {
   loadLeaderboards,
@@ -92,6 +92,7 @@ export default function App() {
     undefined
   );
   const [activeRoomCode, setActiveRoomCode] = useState<string>('');
+  const [inviteRoomCode, setInviteRoomCode] = useState<string>('');
 
   // Keep refs synced for synchronous reads inside game engine callbacks
   const leaderboardsRef = useRef(leaderboards);
@@ -110,6 +111,18 @@ export default function App() {
     return subscribeViewport((metrics) => {
       setViewportHeight(metrics.height);
     });
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('room');
+    if (!raw) return;
+    const clean = normalizeRoomCode(raw);
+    if (clean.length === 4) {
+      window.history.replaceState({}, '', window.location.pathname);
+      setInviteRoomCode(clean);
+      setScreen('lobby');
+    }
   }, []);
 
   useEffect(() => {
@@ -288,7 +301,6 @@ export default function App() {
     } => {
       const isCampaign = !payload.isCustom && payload.levelId >= 1 && payload.levelId <= 30;
 
-      // Update best score even on defeat if higher
       if (isCampaign && payload.score > 0) {
         setProgress((prev) => {
           if (payload.score <= prev.bestScore) return prev;
@@ -298,7 +310,6 @@ export default function App() {
         });
       }
 
-      // Record per-level Top-5 local leaderboard for campaign maps 1..30
       let levelTop: LevelRecord[] = [];
       let insertedId: string | null = null;
       if (isCampaign) {
@@ -316,12 +327,10 @@ export default function App() {
         insertedId = res.insertedId;
       }
 
-      // Update achievements for match completion / perfect run / cumulative score
       const achRes = applyMatchEndToAchievements(achievementsRef.current, payload);
       achievementsRef.current = achRes.nextStore;
       setAchievements(achRes.nextStore);
 
-      // Update daily challenges (victories, no-damage victories, score)
       const dailyRes = applyMatchEndToDaily(dailyStoreRef.current, payload);
       dailyStoreRef.current = dailyRes.nextStore;
       setDailyStore(dailyRes.nextStore);
@@ -340,6 +349,7 @@ export default function App() {
     networkManager.destroy();
     setActiveCustomLevel(null);
     setReturnToEditorAfterPlay(false);
+    setInviteRoomCode('');
     setScreen('menu');
   }, []);
 
@@ -379,7 +389,6 @@ export default function App() {
           }}
           onOpenDaily={() => {
             soundEngine.unlock();
-            // Refresh store in case date rolled over midnight
             const fresh = loadDailyChallengesStore();
             dailyStoreRef.current = fresh;
             setDailyStore(fresh);
@@ -442,6 +451,7 @@ export default function App() {
       {screen === 'lobby' && (
         <CoopLobby
           initialLevelId={progress.lastLevel}
+          initialInviteCode={inviteRoomCode}
           onStartMatch={handleStartCoop}
           onBack={handleExitMenu}
         />

@@ -3,6 +3,9 @@ import { GameStateSnapshot, InputState, NetworkPacket } from './types';
 
 const ROOM_PREFIX = 'bcr-tanks-2026-';
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PING_INTERVAL_MS = 2_500;
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+const RECONNECT_INTERVAL_MS = 7_000;
 
 export type NetworkConnectionState =
   | 'idle'
@@ -47,6 +50,17 @@ export class NetworkManager {
   private reconnectTimer: number | null = null;
   private latencyMs = 0;
 
+  private intentionalDestroy = false;
+  private hasEverConnected = false;
+  private isAttemptingReconnect = false;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleNetworkBack);
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+  }
+
   public setCallbacks(callbacks: NetworkCallbacks): void {
     this.callbacks = callbacks;
   }
@@ -76,37 +90,52 @@ export class NetworkManager {
     this.callbacks.onStateChange?.(next, message);
   }
 
-  public createRoom(): Promise<string> {
+  private createPeerInstance(peerId?: string): Peer {
+    const options = {
+      debug: 0,
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          { urls: 'stun:stun2.l.google.com:19302' },
+        ],
+      },
+    };
+    return peerId ? new Peer(peerId, options) : new Peer(options);
+  }
+
+  public createRoom(customCode?: string): Promise<string> {
     this.destroy();
+    this.intentionalDestroy = false;
+    this.hasEverConnected = false;
     this.role = 'host';
-    this.roomCode = generateRoomCode();
+    this.roomCode = customCode ? normalizeRoomCode(customCode) : generateRoomCode();
     this.setState('creating', 'Создание комнаты...');
 
     return new Promise((resolve, reject) => {
       const peerId = `${ROOM_PREFIX}${this.roomCode}`;
-      const peer = new Peer(peerId, {
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-          ],
-        },
-      });
+      const peer = this.createPeerInstance(peerId);
       this.peer = peer;
 
       let settled = false;
+      const timeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.setState('error', 'Сервер сигнализации не отвечает.');
+          reject(new Error('Таймаут создания комнаты.'));
+        }
+      }, 12_000);
 
       peer.on('open', () => {
         if (!settled) {
           settled = true;
+          window.clearTimeout(timeout);
           this.setState('waiting', 'Ожидание подключения Игрока 2...');
           resolve(this.roomCode);
         }
       });
 
       peer.on('connection', (connection) => {
-        // Accept latest connection (supports seamless reconnect)
         if (this.conn && this.conn !== connection) {
           try {
             this.conn.close();
@@ -118,16 +147,13 @@ export class NetworkManager {
       });
 
       peer.on('disconnected', () => {
-        if (this.peer && !this.peer.destroyed) {
-          try {
-            this.peer.reconnect();
-          } catch {
-            // ignore
-          }
+        if (!this.intentionalDestroy && this.hasEverConnected && !this.isConnected()) {
+          this.handleDisconnect();
         }
       });
 
-      peer.on('error', (err) => {
+      peer.on('error', (err: Error & { type?: string }) => {
+        window.clearTimeout(timeout);
         const msg =
           err.type === 'unavailable-id'
             ? 'Код занят, попробуйте создать комнату ещё раз.'
@@ -136,8 +162,8 @@ export class NetworkManager {
           settled = true;
           this.setState('error', msg);
           reject(new Error(msg));
-        } else if (!this.isConnected()) {
-          this.setState('reconnecting', 'Ожидание восстановления связи...');
+        } else if (!this.intentionalDestroy && !this.isConnected()) {
+          this.handleDisconnect();
         }
       });
     });
@@ -150,20 +176,14 @@ export class NetworkManager {
       return Promise.reject(new Error('Введите корректный 4-символьный код комнаты.'));
     }
 
+    this.intentionalDestroy = false;
+    this.hasEverConnected = false;
     this.role = 'client';
     this.roomCode = code;
     this.setState('connecting', `Подключение к комнате ${code}...`);
 
     return new Promise((resolve, reject) => {
-      const peer = new Peer({
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-          ],
-        },
-      });
+      const peer = this.createPeerInstance();
       this.peer = peer;
 
       let settled = false;
@@ -191,7 +211,7 @@ export class NetworkManager {
         });
       });
 
-      peer.on('error', (err) => {
+      peer.on('error', (err: Error & { type?: string }) => {
         if (!settled) {
           settled = true;
           window.clearTimeout(timeout);
@@ -201,38 +221,121 @@ export class NetworkManager {
               : 'Не удалось подключиться к комнате.';
           this.setState('error', msg);
           reject(new Error(msg));
-        } else {
+        } else if (!this.intentionalDestroy) {
           this.handleDisconnect();
         }
       });
     });
   }
 
+  public forceReconnect(): void {
+    if (this.intentionalDestroy || !this.roomCode || !this.role) return;
+    this.isAttemptingReconnect = false;
+    try {
+      this.peer?.destroy();
+    } catch {
+      // ignore
+    }
+    this.peer = null;
+    this.setState('reconnecting', 'Пересоздаём канал связи...');
+    this.attemptReconnect();
+  }
+
   public attemptReconnect(): void {
-    if (this.role === 'client' && this.roomCode && this.peer && !this.peer.destroyed) {
-      this.setState('reconnecting', `Повторное подключение к ${this.roomCode}...`);
+    if (
+      this.intentionalDestroy ||
+      this.isConnected() ||
+      this.isAttemptingReconnect ||
+      !this.roomCode ||
+      !this.role
+    ) {
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.setState('reconnecting', 'Нет интернета — ждём появления сети...');
+      return;
+    }
+
+    this.isAttemptingReconnect = true;
+
+    try {
       try {
-        if (this.peer.disconnected) {
-          this.peer.reconnect();
-        }
-        const hostId = `${ROOM_PREFIX}${this.roomCode}`;
-        const conn = this.peer.connect(hostId, {
-          reliable: false,
-          serialization: 'json',
-        });
-        this.attachConnection(conn);
+        this.conn?.close();
       } catch {
-        // Wait for next attempt
+        // ignore
       }
-    } else if (this.role === 'host' && this.peer && !this.peer.destroyed) {
-      this.setState('reconnecting', 'Ожидание переподключения Игрока 2...');
-      if (this.peer.disconnected) {
+      this.conn = null;
+
+      if (this.role === 'host') {
+        if (this.peer && !this.peer.destroyed && !this.peer.disconnected && this.peer.open) {
+          this.setState('reconnecting', `Комната ${this.roomCode} активна — ждём Игрока 2...`);
+          this.isAttemptingReconnect = false;
+          return;
+        }
+
         try {
-          this.peer.reconnect();
+          this.peer?.destroy();
         } catch {
           // ignore
         }
+        this.peer = null;
+
+        const peer = this.createPeerInstance(`${ROOM_PREFIX}${this.roomCode}`);
+        this.peer = peer;
+
+        peer.on('open', () => {
+          this.setState('reconnecting', `Комната ${this.roomCode} восстановлена — ждём Игрока 2...`);
+          this.isAttemptingReconnect = false;
+        });
+
+        peer.on('connection', (connection) => {
+          this.attachConnection(connection);
+        });
+
+        peer.on('error', () => {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          if (this.peer === peer) this.peer = null;
+          this.isAttemptingReconnect = false;
+        });
+      } else {
+        try {
+          this.peer?.destroy();
+        } catch {
+          // ignore
+        }
+        this.peer = null;
+
+        const peer = this.createPeerInstance();
+        this.peer = peer;
+
+        peer.on('open', () => {
+          this.setState('reconnecting', `Повторное подключение к ${this.roomCode}...`);
+          const hostId = `${ROOM_PREFIX}${this.roomCode}`;
+          const conn = peer.connect(hostId, {
+            reliable: false,
+            serialization: 'json',
+          });
+          this.attachConnection(conn);
+          this.isAttemptingReconnect = false;
+        });
+
+        peer.on('error', () => {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          if (this.peer === peer) this.peer = null;
+          this.isAttemptingReconnect = false;
+        });
       }
+    } catch {
+      this.isAttemptingReconnect = false;
     }
   }
 
@@ -240,6 +343,7 @@ export class NetworkManager {
     this.conn = conn;
 
     conn.on('open', () => {
+      this.hasEverConnected = true;
       this.clearReconnectTimer();
       this.lastPongAt = Date.now();
       this.setState('connected', 'Игрок 2 подключен');
@@ -252,17 +356,15 @@ export class NetworkManager {
     conn.on('data', (raw) => {
       if (!raw || typeof raw !== 'object') return;
       const packet = raw as NetworkPacket;
+      this.lastPongAt = Date.now();
       if (packet.type === 'ping') {
         this.send({ type: 'pong', ts: packet.ts });
-        this.lastPongAt = Date.now();
         return;
       }
       if (packet.type === 'pong') {
-        this.lastPongAt = Date.now();
         this.latencyMs = Math.max(1, Math.round((Date.now() - packet.ts) / 2));
         return;
       }
-      this.lastPongAt = Date.now();
       this.callbacks.onPacket?.(packet);
     });
 
@@ -281,21 +383,42 @@ export class NetworkManager {
 
   private handleDisconnect(): void {
     this.stopHeartbeat();
-    if (this.state === 'idle') return;
-    this.setState('reconnecting', 'Соединение потеряно. Ожидание переподключения...');
+    if (this.intentionalDestroy || this.state === 'idle') return;
+
+    this.setState('reconnecting', 'Соединение потеряно. Восстанавливаем связь...');
     this.callbacks.onPeerDisconnected?.();
 
-    if (this.role === 'client') {
-      this.clearReconnectTimer();
-      this.reconnectTimer = window.setInterval(() => {
-        if (this.state === 'reconnecting') {
-          this.attemptReconnect();
-        } else {
-          this.clearReconnectTimer();
-        }
-      }, 3500);
-    }
+    if (this.reconnectTimer !== null) return;
+    this.reconnectTimer = window.setInterval(() => {
+      if (this.state === 'reconnecting') {
+        this.attemptReconnect();
+      } else {
+        this.clearReconnectTimer();
+      }
+    }, RECONNECT_INTERVAL_MS);
+
+    this.attemptReconnect();
   }
+
+  private handleNetworkBack = (): void => {
+    if (!this.intentionalDestroy && this.hasEverConnected && !this.isConnected()) {
+      this.forceReconnect();
+    }
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (
+      document.visibilityState === 'visible' &&
+      !this.intentionalDestroy &&
+      this.hasEverConnected
+    ) {
+      if (!this.isConnected() || Date.now() - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+        this.forceReconnect();
+      } else {
+        this.send({ type: 'ping', ts: Date.now() });
+      }
+    }
+  };
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
@@ -303,10 +426,10 @@ export class NetworkManager {
     this.pingInterval = window.setInterval(() => {
       if (!this.conn || !this.conn.open) return;
       this.send({ type: 'ping', ts: Date.now() });
-      if (Date.now() - this.lastPongAt > 8500) {
+      if (Date.now() - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
         this.handleDisconnect();
       }
-    }, 2000);
+    }, PING_INTERVAL_MS);
   }
 
   private stopHeartbeat(): void {
@@ -321,6 +444,7 @@ export class NetworkManager {
       window.clearInterval(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.isAttemptingReconnect = false;
   }
 
   public send(packet: NetworkPacket): void {
@@ -352,6 +476,8 @@ export class NetworkManager {
   }
 
   public destroy(): void {
+    this.intentionalDestroy = true;
+    this.hasEverConnected = false;
     this.stopHeartbeat();
     this.clearReconnectTimer();
     this.state = 'idle';
